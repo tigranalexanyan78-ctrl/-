@@ -57,6 +57,7 @@ DELAY_MAX = float(os.environ.get("CRAWL_DELAY_MAX", "1.6"))
 CHECKPOINT_EVERY = int(os.environ.get("CRAWL_CHECKPOINT_EVERY", "1500"))
 CHECKPOINT_SECONDS = int(os.environ.get("CRAWL_CHECKPOINT_SECONDS", "1200"))
 MAX_ATTEMPTS = 3
+MAX_RUNTIME = int(os.environ.get("CRAWL_MAX_RUNTIME", "0"))  # seconds, 0=unlimited
 MAX_BYTES = 3 * 1024 * 1024
 REQUEST_TIMEOUT = (10, 45)
 
@@ -1235,6 +1236,10 @@ def stage_crawl(conn, pilot=False, limit_products=None, limit_listings=None):
             time.sleep(5)
             if gate.get("blocked_until") and time.time() < gate["blocked_until"]:
                 log("domain cool-down active...")
+            if MAX_RUNTIME and time.time() - t0 > MAX_RUNTIME:
+                stop["flag"] = True
+                log(f"max runtime {MAX_RUNTIME}s reached: stopping workers")
+                break
     except KeyboardInterrupt:
         stop["flag"] = True
         log("interrupt: finishing workers...")

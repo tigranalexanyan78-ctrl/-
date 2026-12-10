@@ -67,9 +67,10 @@ jobs:
 
       - name: Run crawler
         env:
-          CRAWL_WORKERS: "6"
-          CRAWL_DELAY_MIN: "0.6"
-          CRAWL_DELAY_MAX: "1.2"
+          CRAWL_WORKERS: "12"
+          CRAWL_DELAY_MIN: "0.15"
+          CRAWL_DELAY_MAX: "0.45"
+          CRAWL_MAX_RUNTIME: "19800"
           CRAWL_CHECKPOINT_EVERY: "2000"
           CRAWL_CHECKPOINT_SECONDS: "900"
         run: |
