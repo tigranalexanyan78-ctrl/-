@@ -1150,6 +1150,10 @@ def stage_crawl(conn, pilot=False, limit_products=None, limit_listings=None):
     refine_leaf_kinds(conn)
     if pilot:
         kinds = ("product",)
+    elif os.environ.get("CRAWL_PRODUCT_FIRST", "1") == "1":
+        # listing pages already revealed the whole catalog; products are the
+        # deliverable, so they go first and listings are drained afterwards
+        kinds = ("product", "category", "catalog", "content", "listing", "static")
     else:
         kinds = ALL_KINDS
     kind_sql = ",".join("?" * len(kinds))

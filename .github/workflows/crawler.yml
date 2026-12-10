@@ -71,8 +71,8 @@ jobs:
           CRAWL_DELAY_MIN: "0.15"
           CRAWL_DELAY_MAX: "0.45"
           CRAWL_MAX_RUNTIME: "19800"
-          CRAWL_CHECKPOINT_EVERY: "2000"
-          CRAWL_CHECKPOINT_SECONDS: "900"
+          CRAWL_CHECKPOINT_EVERY: "2500"
+          CRAWL_CHECKPOINT_SECONDS: "3600"
         run: |
           rm -f crawl/trigger/*.run || true
           python scripts/crawler.py --stage "${{ steps.stage.outputs.stage }}"
