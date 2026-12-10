@@ -63,11 +63,11 @@ jobs:
 
       - name: Run crawler
         env:
-          CRAWL_WORKERS: "4"
-          CRAWL_DELAY_MIN: "0.8"
-          CRAWL_DELAY_MAX: "1.6"
-          CRAWL_CHECKPOINT_EVERY: "1500"
-          CRAWL_CHECKPOINT_SECONDS: "1200"
+          CRAWL_WORKERS: "6"
+          CRAWL_DELAY_MIN: "0.6"
+          CRAWL_DELAY_MAX: "1.2"
+          CRAWL_CHECKPOINT_EVERY: "3000"
+          CRAWL_CHECKPOINT_SECONDS: "1800"
         run: |
           rm -f crawl/trigger/*.run || true
           python scripts/crawler.py --stage "${{ steps.stage.outputs.stage }}"
