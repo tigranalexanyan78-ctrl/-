@@ -2,3 +2,28 @@ __pycache__/
 *.pyc
 crawl/raw/sitemap.xml
 crawl/raw/*.part
+crawl/out/*.csv
+crawl/out/*.jsonl
+crawler_master.sqlite3
+
+# live crawl state (large, regenerated): only the gz resume snapshot is committed
+crawl/work.sqlite3
+crawl/work.sqlite3-wal
+crawl/work.sqlite3-shm
+crawl/state.sqlite3
+crawl/state.sqlite3-wal
+crawl/state.sqlite3-shm
+# incremental exports are derived from the snapshot; final set is committed once
+crawl/out/*.jsonl
+crawl/out/*.csv
+crawl/out/publish_summary.json
+crawler_master.sqlite3
+crawler_master.sqlite3.gz
+
+# working resume files are small and must survive between runs
+!crawl/out/progress.json
+!crawl/out/products.jsonl
+!crawl/out/product_attributes.jsonl
+!crawl/out/categories.jsonl
+!crawl/out/discovered_urls.jsonl
+!crawl/out/url_checks.jsonl

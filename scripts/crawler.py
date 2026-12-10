@@ -40,7 +40,9 @@ CRAWL = ROOT / "crawl"
 OUT = CRAWL / "out"
 RAW = CRAWL / "raw"
 SAMPLES = RAW / "samples"
-STATE_DB = CRAWL / "state.sqlite3"
+STATE_DB = CRAWL / "work.sqlite3"        # live transactional store (not committed)
+STATE_COMMITTED = CRAWL / "state.sqlite3"      # unpacked snapshot (not committed)
+STATE_GZ = CRAWL / "state.sqlite3.gz"          # committed resume snapshot
 TRIGGER_DIR = CRAWL / "trigger"
 
 BASE = "https://www.ck-smit.ru"
@@ -202,6 +204,24 @@ CREATE INDEX IF NOT EXISTS idx_errors_url ON crawl_errors(url);
 """
 
 
+def bootstrap_state():
+    """On a fresh runner the committed snapshot becomes the live work DB."""
+    if STATE_DB.exists():
+        return
+    if STATE_GZ.exists():
+        STATE_DB.parent.mkdir(parents=True, exist_ok=True)
+        tmp = Path(str(STATE_DB) + ".part")
+        with gzip.open(STATE_GZ, "rb") as fi, open(tmp, "wb") as fo:
+            shutil.copyfileobj(fi, fo, 1024 * 1024)
+        tmp.replace(STATE_DB)
+        log(f"bootstrapped {STATE_DB.name} from {STATE_GZ.name} "
+            f"({size_mb(STATE_DB):.1f} MB)")
+    elif STATE_COMMITTED.exists():
+        shutil.copyfile(STATE_COMMITTED, STATE_DB)
+        log(f"bootstrapped {STATE_DB.name} from {STATE_COMMITTED.name} "
+            f"({size_mb(STATE_DB):.1f} MB)")
+
+
 def open_db() -> sqlite3.Connection:
     CRAWL.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(STATE_DB), timeout=60)
@@ -210,6 +230,60 @@ def open_db() -> sqlite3.Connection:
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.executescript(SCHEMA)
     return conn
+
+
+# --------------------------------------------------------------------------
+# Compact state snapshots
+# --------------------------------------------------------------------------
+# GitHub rejects any single file >= 100 MiB, and the working DB grows past
+# that once ~45k URLs are indexed. The working DB is therefore kept as the
+# live, transactional store only; crawl/state.sqlite3 (the file that is
+# actually committed) is regenerated as a VACUUMed, index-light snapshot.
+
+PUSH_FILE_LIMIT = 100 * 1024 * 1024
+_push_guard = {"disabled_until_push_mb": 0}
+
+
+def build_snapshot(state_path: Path, snapshot_path: Path, gz_path: Path | None = None) -> Path:
+    """Rewrite a compact copy of the state DB for committing."""
+    snap = Path(str(snapshot_path) + ".tmp")
+    for p in (snap, Path(str(snap) + "-wal"), Path(str(snap) + "-shm")):
+        if p.exists():
+            try:
+                p.unlink()
+            except OSError:
+                pass
+    src = sqlite3.connect(f"file:{state_path}?mode=ro", uri=True, timeout=120)
+    dst = sqlite3.connect(str(snap))
+    try:
+        src.backup(dst)
+        # strip the indexes that are only useful for the live queue; open_db()
+        # recreates them from SCHEMA on the next run
+        for stmt in ("DROP INDEX IF EXISTS idx_discovery_url",
+                     "DROP INDEX IF EXISTS idx_frontier_urlkey",
+                     "DROP INDEX IF EXISTS idx_frontier_kind",
+                     "DROP INDEX IF EXISTS idx_checks_url"):
+            dst.execute(stmt)
+        dst.execute("PRAGMA journal_mode=DELETE")
+        dst.execute("VACUUM")
+        dst.commit()
+    finally:
+        src.close()
+        dst.close()
+    snap.replace(snapshot_path)
+    if gz_path is not None:
+        tmp_gz = Path(str(gz_path) + ".part")
+        with open(snapshot_path, "rb") as fi, gzip.open(tmp_gz, "wb", 6) as fo:
+            shutil.copyfileobj(fi, fo, 1024 * 1024)
+        tmp_gz.replace(gz_path)
+    return snapshot_path
+
+
+def size_mb(path: Path) -> float:
+    try:
+        return path.stat().st_size / (1024 * 1024)
+    except OSError:
+        return 0.0
 
 
 def set_progress(conn, key, value):
@@ -1252,6 +1326,19 @@ def git_checkpoint(msg):
                        capture_output=True)
         subprocess.run(["git", "config", "user.email", "crawler@users.noreply.github.com"],
                        capture_output=True)
+        gz_mb = 0.0
+        if STATE_DB.exists():
+            try:
+                build_snapshot(STATE_DB, STATE_COMMITTED, STATE_GZ)
+                gz_mb = size_mb(STATE_GZ)
+                log(f"snapshot: {size_mb(STATE_COMMITTED):.1f} MB -> "
+                    f"{gz_mb:.1f} MB gz")
+            except Exception as e:
+                log(f"snapshot failed: {e}")
+        if gz_mb >= 95:
+            log(f"checkpoint SKIPPED: snapshot {gz_mb:.1f} MB would exceed "
+                f"GitHub's 100 MiB file limit; live work DB keeps the state")
+            return False
         subprocess.run(["git", "add", "-A", "crawl"], capture_output=True)
         st = subprocess.run(["git", "diff", "--cached", "--quiet"], capture_output=True)
         if st.returncode == 0:
@@ -1298,6 +1385,7 @@ def main():
     args = ap.parse_args()
     stage = resolve_stage(args.stage)
     log(f"stage = {stage}")
+    bootstrap_state()
     conn = open_db()
     try:
         if stage == "sitemap":
