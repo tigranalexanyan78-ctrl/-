@@ -189,7 +189,8 @@ CREATE TABLE IF NOT EXISTS crawl_progress(
   updated_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_frontier_status ON url_frontier(domain, status);
-CREATE INDEX IF NOT EXISTS idx_frontier_kind ON url_frontier(kind, status);
+CREATE INDEX IF NOT EXISTS idx_frontier_kind ON url_frontier(kind, status, depth);
+CREATE INDEX IF NOT EXISTS idx_frontier_pop ON url_frontier(status, kind, depth);
 CREATE INDEX IF NOT EXISTS idx_frontier_urlkey ON url_frontier(url_key);
 CREATE INDEX IF NOT EXISTS idx_discovery_url ON url_discovery(url);
 CREATE INDEX IF NOT EXISTS idx_checks_url ON url_checks(url);
@@ -1178,9 +1179,14 @@ def stage_crawl(conn, pilot=False, limit_products=None, limit_listings=None):
                         return
                     if limit_listings is not None and listings_done >= limit_listings:
                         return
-                    row = conn_w.execute(
-                        f"SELECT url FROM url_frontier WHERE status='new' AND kind IN ({kind_sql}) "
-                        f"ORDER BY {order_sql} LIMIT 1", kinds).fetchone()
+                    row = None
+                    for k in kinds:  # queue priority is expressed by kind order
+                        row = conn_w.execute(
+                            "SELECT url FROM url_frontier "
+                            "WHERE status='new' AND kind=? "
+                            "ORDER BY depth, url LIMIT 1", (k,)).fetchone()
+                        if row is not None:
+                            break
                     if row is None:
                         return
                     url = row[0]
