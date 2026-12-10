@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+crawl/raw/sitemap.xml
+crawl/raw/*.part
