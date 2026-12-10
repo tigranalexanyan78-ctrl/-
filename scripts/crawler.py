@@ -1,19 +1,17 @@
 #!/usr/bin/env python3
 """CK-SMIT.ru universal crawler (Lemana Match crawl 5.0).
 
-Runs on a GitHub Actions runner where outbound internet is open.
-Local sandbox cannot reach the target site directly, so the workflow
-executes this script server-side and commits results back to the branch.
+Runs on a GitHub Actions runner (open internet). The local sandbox cannot
+reach the target site, so .github/workflows/crawler.yml executes this script
+server-side and commits results back to the branch.
 
-Stages (set via crawl/trigger/<stage>.run file or CLI --stage):
+Stages (crawl/trigger/<stage>.run or --stage):
   sitemap - robots.txt + sitemap.xml discovery, catalog index, sample pages
-  pilot   - sitemap + small batch of product/listing pages (parser validation)
+  pilot   - sitemap + small product batch (parser validation)
   crawl   - full frontier processing with checkpoint commits
 
-State lives in crawl/state.sqlite3 with the master schema
-(domains, categories, url_frontier, url_discovery, url_checks, products,
-product_attributes, crawl_errors, crawl_progress) so it can be published
-as crawler_master.sqlite3 as-is.
+State: crawl/state.sqlite3 (master schema) -> published by scripts/build_db.py
+as crawler_master.sqlite3 + CSV/JSONL exports.
 """
 from __future__ import annotations
 
@@ -68,9 +66,7 @@ NOT_FOUND_MARKERS = (
 
 now = lambda: datetime.now(timezone.utc).isoformat(timespec="seconds")
 
-# --------------------------------------------------------------------------
-# State DB (master schema)
-# --------------------------------------------------------------------------
+CKPT_LOCK = threading.Lock()
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS domains(
@@ -210,16 +206,18 @@ def open_db() -> sqlite3.Connection:
     CRAWL.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(STATE_DB), timeout=60)
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=60000")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.executescript(SCHEMA)
     return conn
 
 
 def set_progress(conn, key, value):
+    val = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
     conn.execute(
         "INSERT INTO crawl_progress(key,domain,value,updated_at) VALUES(?,?,?,?) "
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
-        (key, DOMAIN, json.dumps(value, ensure_ascii=False) if not isinstance(value, str) else value, now()))
+        (key, DOMAIN, val, now()))
     conn.commit()
 
 
@@ -258,17 +256,12 @@ def session() -> requests.Session:
     return s
 
 
-class Blocked(Exception):
-    pass
-
-
 def fetch(url, retries=MAX_ATTEMPTS, stream_to: Path | None = None):
-    """GET url. Returns (response, None) or (None, error_string)."""
     last_err = None
     for attempt in range(1, retries + 1):
         try:
-            resp = session().get(url, timeout=REQUEST_TIMEOUT, stream=stream_to is not None,
-                                 allow_redirects=True)
+            resp = session().get(url, timeout=REQUEST_TIMEOUT,
+                                 stream=stream_to is not None, allow_redirects=True)
             if resp.status_code == 429:
                 wait = 20 * attempt + random.uniform(0, 5)
                 log(f"429 on {url}, sleeping {wait:.0f}s")
@@ -282,10 +275,10 @@ def fetch(url, retries=MAX_ATTEMPTS, stream_to: Path | None = None):
                 time.sleep(5 * attempt)
                 continue
             if resp.status_code == 403:
-                return resp, None  # caller decides; do not retry blindly
+                return resp, None
             if stream_to is not None:
                 stream_to.parent.mkdir(parents=True, exist_ok=True)
-                tmp = stream_to.with_suffix(stream_to.suffix + ".part")
+                tmp = Path(str(stream_to) + ".part")
                 n = 0
                 with open(tmp, "wb") as f:
                     for chunk in resp.iter_content(65536):
@@ -317,7 +310,7 @@ def norm_url(url: str) -> str:
     if p.scheme not in ("http", "https"):
         return url
     host = p.netloc.lower()
-    path = p.path or "/"
+    path = re.sub(r"/{2,}", "/", p.path or "/")
     return f"{p.scheme}://{host}{path}" + (f"?{p.query}" if p.query else "")
 
 
@@ -327,7 +320,6 @@ def same_site(url: str) -> bool:
 
 
 def catalog_leaf_candidates(urls):
-    """Sort catalog URLs; leaf = not a strict prefix of another catalog URL."""
     cat = sorted({u.rstrip("/") for u in urls if "/catalog/" in u and not urlparse(u).query})
     leaves = set()
     for i, u in enumerate(cat):
@@ -335,6 +327,28 @@ def catalog_leaf_candidates(urls):
         if not (nxt and nxt.startswith(u + "/")):
             leaves.add(u)
     return leaves
+
+
+def refine_leaf_kinds(conn):
+    """Recompute product/category kinds for not-yet-fetched catalog URLs.
+
+    Prefix analysis runs over ALL catalog URLs (any status) so a category whose
+    children were already fetched is not mistaken for a leaf.
+    """
+    rows = conn.execute(
+        "SELECT url FROM url_frontier WHERE kind IN ('catalog','product','category') "
+        "AND url NOT LIKE '%?%'").fetchall()
+    urls = [r[0] for r in rows]
+    if not urls:
+        return
+    leaves = catalog_leaf_candidates(urls)
+    new_urls = [r[0] for r in conn.execute(
+        "SELECT url FROM url_frontier WHERE kind IN ('catalog','product','category') "
+        "AND status='new' AND url NOT LIKE '%?%'")]
+    for u in new_urls:
+        conn.execute("UPDATE url_frontier SET kind=? WHERE url=? AND status='new'",
+                     ("product" if u.rstrip("/") in leaves else "category", u))
+    conn.commit()
 
 
 def discover(conn, url, source, source_url=None):
@@ -348,7 +362,7 @@ def discover(conn, url, source, source_url=None):
         pass
 
 
-def frontier_add(conn, url, kind, source, parent=None, depth=0, status="new"):
+def frontier_add(conn, url, kind, source, parent=None, depth=0):
     url = norm_url(url)
     if not same_site(url):
         return
@@ -358,14 +372,14 @@ def frontier_add(conn, url, kind, source, parent=None, depth=0, status="new"):
         "ON CONFLICT(url) DO UPDATE SET "
         "  kind=CASE WHEN url_frontier.kind IN ('product','category','listing') "
         "            THEN url_frontier.kind ELSE excluded.kind END, "
-        "  depth=MIN(url_frontier.depth, excluded.depth), "
+        "  depth=MIN(COALESCE(url_frontier.depth,99), excluded.depth), "
         "  updated_at=excluded.updated_at "
         "WHERE url_frontier.status IN ('new','error')",
-        (url, DOMAIN, norm_url(url), kind, source, parent, depth, status, now()))
+        (url, DOMAIN, norm_url(url), kind, source, parent, depth, "new", now()))
 
 
 # --------------------------------------------------------------------------
-# Page classification & extraction
+# Classification & extraction
 # --------------------------------------------------------------------------
 
 def page_title(soup) -> str:
@@ -381,57 +395,67 @@ def classify(soup: BeautifulSoup, text: str, url: str, status: int) -> str:
     title = page_title(soup).lower()
     if any(m in low[:3000] for m in NOT_FOUND_MARKERS) or "404" in title[:80]:
         return "not_found"
-    h1 = soup.find("h1")
-    has_article = re.search(r"артикул\s*:", low) is not None
-    has_price = ("руб" in low) or ("розничная цена" in low) or bool(
-        re.search(r"\bRUB\s?\d", text))
-    has_props = soup.find(id="t2") is not None or "характеристики" in low
-    has_pagination = bool(re.search(r"[?&]p=\d+", str(soup)))
-    has_sort = "сортировать по" in low
-    in_catalog = "/catalog/" in url
-
-    if h1 and has_article and (has_price or has_props) and in_catalog:
-        return "product"
-    if has_sort or (has_pagination and in_catalog):
-        return "listing"
-    if h1 and in_catalog and ("/catalog/" in (h1.get_text() or "")) is False:
-        # catalog page without sort/pagination: subcategory grid or empty category
-        if soup.select('a[href*="/catalog/"]'):
-            return "category"
     if url.rstrip("/") == BASE:
         return "home"
+    in_catalog = "/catalog/" in url
+    h1 = soup.find("h1")
+    is_product = bool(soup.select_one(".catalog-item__prices")) or \
+                 bool(soup.select_one(".catalog-item__articul"))
+    if in_catalog and h1 and is_product:
+        return "product"
     path = urlparse(url).path
     if any(seg in path for seg in ("/news/", "/articles/", "/company/", "/contacts/")):
         return "content"
+    if in_catalog:
+        if "сортировать по" in low or re.search(r"[?&]p=\d+", str(soup)):
+            return "listing"
+        if h1:
+            return "category"
+        return "category"
     if h1:
         return "other"
     return "other"
 
 
-PRICE_RE = re.compile(r"(\d[\d\s]*[.,]\d{2})\s*(руб\.?|RUB)", re.I)
-ARTICLE_RE = re.compile(r"Артикул[:\s]*\*{0,2}\s*([^\n*|<]+)", re.I)
-
-
-def parse_price(s):
+def parse_price_str(s):
+    if not s:
+        return None
+    s = s.replace("\xa0", "").replace(" ", "").strip()
+    if not s or s in ("-", "—", "–") or not re.search(r"\d", s):
+        return None
+    m = re.search(r"(\d+(?:[.,]\d{2})?)", s)
+    if not m:
+        return None
     try:
-        return float(s.replace("\xa0", "").replace(" ", "").replace(",", "."))
-    except Exception:
+        return float(m.group(1).replace(",", "."))
+    except ValueError:
         return None
 
 
+ARTICLE_RE = re.compile(r"Артикул[:\s]*\*{0,2}\s*([A-Za-zА-Яа-я0-9][^\n*|<>]{1,59})", re.I)
+BAD_ARTICLE = ("от а до я", "по алфавиту", "по стоимости")
+
+
 def extract_breadcrumbs(soup, url):
-    for sel in ("nav.breadcrumb a", ".breadcrumb a", ".breadcrumbs a",
-                "[class*=breadcrumb] a", "[class*=path] a", ".b-header__path a"):
+    for sel in ("section.breadcust a", ".breadcust a", "nav.breadcrumb a",
+                ".breadcrumb a", ".breadcrumbs a", "[class*=breadcrumb] a"):
         links = soup.select(sel)
         if links:
-            out = [(a.get_text(strip=True), urljoin(BASE, a.get("href", ""))) for a in links if a.get("href")]
+            out = []
+            for a in links:
+                href = a.get("href")
+                if not href:
+                    continue
+                txt = a.get_text(strip=True)
+                if txt:
+                    out.append((txt, urljoin(url, href)))
             if out:
                 return out
     return []
 
 
 def extract_attrs_block(soup):
-    """Return list of (name, value) from the characteristics tab (#t2) or fallbacks."""
+    """Characteristics from #t2 tab-pane: <li><span><i>Name</i></span> value</li>."""
     pairs = []
     block = soup.find(id="t2")
     if block is None:
@@ -442,20 +466,27 @@ def extract_attrs_block(soup):
     if block is None:
         return pairs
     for li in block.select("li"):
-        txt = li.get_text(" ", strip=True)
-        if not txt:
+        full = li.get_text(" ", strip=True)
+        if not full:
             continue
-        m = re.match(r"^(.{1,80}?)\s*[:–—-]\s*(.+)$", txt)
-        if m:
-            pairs.append((m.group(1).strip(), m.group(2).strip()))
+        name_el = li.find("span")
+        name = name_el.get_text(" ", strip=True) if name_el else None
+        if name and len(name) <= 120:
+            value = full[len(name):].strip() if full.startswith(name) else None
+            if value is None:
+                value = re.sub(r"^" + re.escape(name), "", full).strip(" \t:–—-")
+            value = value.strip(" \t:–—-")
         else:
-            # pattern: <span class="name">X</span><span class="value">Y</span>
-            spans = li.find_all(["span", "b", "strong", "dt"], recursive=True)
-            if len(spans) >= 2:
-                name = spans[0].get_text(strip=True)
-                val = li.get_text(" ", strip=True)[len(name):].strip(" :–-")
-                if name and val:
-                    pairs.append((name, val))
+            m = re.match(r"^(.{1,80}?)\s*[:–—-]\s*(.+)$", full)
+            if m:
+                name, value = m.group(1).strip(), m.group(2).strip()
+            else:
+                continue
+        if not name or not value:
+            continue
+        if value.startswith("http") and "ck-smit.ru" in value:
+            continue  # self-reference link attribute
+        pairs.append((name, value))
     if pairs:
         return pairs
     for tr in block.select("tr"):
@@ -467,23 +498,24 @@ def extract_attrs_block(soup):
     return pairs
 
 
-def extract_stock(soup, text):
-    """Warehouse availability table -> list of dicts."""
+def extract_stock(soup):
+    """Warehouse table(s): <table class=catalog-item__info-table> with Cклад header."""
     rows = []
-    m = re.search(r"Наличие на складах[^\n]*", text, re.I)
-    table = None
-    for t in soup.find_all("table"):
-        tt = t.get_text(" ", strip=True)
-        if "склад" in tt.lower() and ("в наличии" in tt.lower() or "в пути" in tt.lower()):
-            table = t
-            break
-    if table is None:
-        return rows
-    for tr in table.find_all("tr"):
-        cells = [c.get_text(" ", strip=True) for c in tr.find_all(["td", "th"])]
-        if len(cells) >= 3 and cells[0].lower() not in ("склад", "клад", ""):
-            rows.append({"warehouse": cells[0], "in_stock": cells[1], "in_transit": cells[2]})
-    return rows
+    unit = None
+    for table in soup.find_all("table"):
+        head = table.get_text(" ", strip=True)[:200].lower()
+        if "клад" in head and "в наличии" in head:
+            title_el = table.find_previous("p", class_=re.compile("info-title"))
+            if title_el and not unit:
+                m = re.search(r"Наличие на складах,\s*(\S+)", title_el.get_text(" ", strip=True), re.I)
+                if m:
+                    unit = m.group(1)
+            for tr in table.find_all("tr"):
+                cells = [c.get_text(" ", strip=True) for c in tr.find_all(["td", "th"])]
+                if len(cells) >= 3 and cells[0].lower() not in ("склад", "cклад", ""):
+                    rows.append({"warehouse": cells[0], "in_stock": cells[1],
+                                 "in_transit": cells[2]})
+    return rows, unit
 
 
 def extract_product(soup, url, final_url, status, checked_at):
@@ -491,50 +523,76 @@ def extract_product(soup, url, final_url, status, checked_at):
     h1 = soup.find("h1")
     name = h1.get_text(strip=True) if h1 else None
 
-    art = ARTICLE_RE.search(text)
-    article_seller = art.group(1).strip() if art else None
+    # --- article -------------------------------------------------------
+    article_seller = None
+    art_el = soup.select_one(".catalog-item__articul-item")
+    if art_el:
+        sp = art_el.find("span")
+        article_seller = (sp or art_el).get_text(strip=True)
+        article_seller = re.sub(r"^Артикул[:\s]*", "", article_seller).strip() or None
+    if not article_seller:
+        m = ARTICLE_RE.search(text)
+        if m:
+            cand = m.group(1).strip()
+            if not any(b in cand.lower() for b in BAD_ARTICLE):
+                article_seller = cand
     if article_seller and len(article_seller) > 60:
         article_seller = None
 
+    # --- prices --------------------------------------------------------
     retail = wholesale = None
     unit = None
-    m = re.search(r"розничная цена[:\s]*([\d\s\xa0]+[.,]\d{2})", text, re.I)
-    if m:
-        retail = parse_price(m.group(1))
-    m = re.search(r"оптовая цена[:\s]*([\d\s\xa0]+[.,]\d{2})", text, re.I)
-    if m:
-        wholesale = parse_price(m.group(1))
-    if retail is None:
-        m = PRICE_RE.search(text)
+    few = soup.select_one(".catalog-item__prices-few-price")
+    many = soup.select_one(".catalog-item__prices-many-price")
+    if few is not None:
+        retail = parse_price_str(few.get_text(" ", strip=True))
+    if many is not None:
+        wholesale = parse_price_str(many.get_text(" ", strip=True))
+    if retail is None and wholesale is None:
+        m = re.search(r"розничная цена[:\s]*([\d\s\xa0]+[.,]\d{2})", text, re.I)
         if m:
-            retail = parse_price(m.group(1))
-    mu = re.search(r"руб\.?\s*/\s*([^\s\n]+)", text, re.I)
-    if mu:
-        unit = mu.group(1)
-    if retail is None:
-        # header pattern like RUB2032.12
+            retail = parse_price_str(m.group(1))
         m = re.search(r"\bRUB\s?(\d[\d\s\xa0]*[.,]\d{2})", text)
-        if m:
-            retail = parse_price(m.group(1))
-
+        if m and retail is None:
+            retail = parse_price_str(m.group(1))
+    hint = soup.select_one(".catalog-item__prices-hint")
+    ctx = hint.get_text(" ", strip=True) if hint else ""
+    m = re.search(r"руб\.?\s*/\s*([^\s.,;)]+)", (few.get_text(" ", strip=True) if few else "") + " " + text[:4000], re.I)
+    if m:
+        unit = m.group(1)
     currency = "RUB" if (retail or wholesale) else None
 
+    # --- availability --------------------------------------------------
     availability = None
-    if re.search(r"в наличии", text, re.I):
+    av_el = soup.select_one("[itemprop=availability]")
+    href = (av_el.get("href") or "") if av_el is not None else ""
+    if "InStock" in href:
         availability = "in_stock"
-    elif re.search(r"запросить срок поставки|под заказ|ожидается", text, re.I):
-        availability = "on_request"
-    elif re.search(r"нет в наличии|отсутствует", text, re.I):
+    elif "OutOfStock" in href:
         availability = "out_of_stock"
-
-    stock_rows = extract_stock(soup, text)
+    elif "PreOrder" in href or "BackOrder" in href:
+        availability = "on_request"
+    stock_rows, stock_unit = extract_stock(soup)
+    if availability is None:
+        if re.search(r"запросить срок поставки|под заказ|ожидается поставка", text, re.I):
+            availability = "on_request"
+        elif re.search(r"нет в наличии|отсутствует", text, re.I):
+            availability = "out_of_stock"
+        elif any(re.search(r"\d", r["in_stock"] or "") for r in stock_rows):
+            availability = "in_stock"
+        elif re.search(r"в наличии", text, re.I):
+            availability = "in_stock"
     stock_json = json.dumps(stock_rows, ensure_ascii=False) if stock_rows else None
 
+    # --- description ---------------------------------------------------
     desc = None
-    d1 = soup.find(id="t1")
-    if d1:
-        ps = d1.find_all("p")
-        desc = "\n".join(p.get_text(" ", strip=True) for p in ps) if ps else d1.get_text(" ", strip=True)
+    d = soup.select_one("[itemprop=description]")
+    if d is not None:
+        desc = d.get("content") or d.get_text(" ", strip=True)
+    if not desc:
+        d = soup.select_one(".catalog-item__desc, .catalog-item__text")
+        if d is not None:
+            desc = d.get_text(" ", strip=True)
     if not desc:
         md = soup.find("meta", attrs={"name": "description"})
         if md and md.get("content"):
@@ -542,6 +600,7 @@ def extract_product(soup, url, final_url, status, checked_at):
     if desc and len(desc) < 10:
         desc = None
 
+    # --- attributes ----------------------------------------------------
     attrs = extract_attrs_block(soup)
     attr_dict = {}
     for k, v in attrs:
@@ -562,24 +621,24 @@ def extract_product(soup, url, final_url, status, checked_at):
     color = attr_get("цвет", "номер цвета ral")
     weight = attr_get("вес")
     volume = attr_get("объем", "ёмкость")
-    size = None
     dims = []
     for k in ("высота", "ширина", "длина", "толщина"):
         v = attr_get(k)
         if v:
             dims.append(f"{k}={v}")
-    if dims:
-        size = "; ".join(dims)
+    size = "; ".join(dims) if dims else None
 
+    # --- breadcrumbs / category ---------------------------------------
     crumbs = extract_breadcrumbs(soup, url)
-    category_path = " > ".join(t for t, _ in crumbs if t and t.lower() not in ("главная",))
-    category = crumbs[-1][0] if crumbs else None
-    # category from breadcrumb minus product name
+    category = None
+    category_path = None
     if crumbs:
-        cat_crumb = [t for t, _ in crumbs if t and t != name]
-        if cat_crumb:
-            category = cat_crumb[-1]
-            category_path = " > ".join(t for t in cat_crumb if t.lower() != "каталог")
+        names = [t for t, _ in crumbs]
+        names = [t for t in names if t.lower() not in ("главная", "каталог")]
+        if name and names and names[-1] == name:
+            names = names[:-1]
+        category = names[-1] if names else None
+        category_path = " > ".join(names) if names else None
 
     canon = None
     link = soup.find("link", rel="canonical")
@@ -591,23 +650,28 @@ def extract_product(soup, url, final_url, status, checked_at):
     if og and og.get("content"):
         img = og["content"]
     if not img:
-        im = soup.find("img")
-        if im and im.get("src") and "images/" in im["src"]:
-            img = urljoin(url, im["src"])
-
-    pack = None
-    m = re.search(r"В упаковке\s*[-–—]?\s*\*{0,2}([^*\n]+)", text, re.I)
-    if m:
-        pack = m.group(1).strip()
+        holder = soup.select_one("section.catalog-item") or soup.select_one(".catcontent")
+        if holder is not None:
+            for im in holder.find_all("img"):
+                src = im.get("src") or ""
+                if "/images/" in src:
+                    img = urljoin(url, src)
+                    break
 
     extra = {}
-    if pack:
-        extra["комплектация/упаковка"] = pack
+    hint_d = soup.select_one(".catalog-item__hint-desc")
+    if hint_d is not None:
+        extra["упаковка"] = hint_d.get_text(" ", strip=True)
     if stock_rows:
         extra["склады"] = stock_rows
-    opt_min = re.search(r"свыше\s*([\d\s\xa0]+)\s*руб", text, re.I)
-    if opt_min:
-        extra["оптовый порог_руб"] = opt_min.group(1).replace("\xa0", "").replace(" ", "")
+    if stock_unit:
+        extra["единица_наличия"] = stock_unit
+    if hint is not None:
+        ht = hint.get_text(" ", strip=True)
+        if ht:
+            extra["условия_опта"] = ht
+    if retail is None and wholesale is None:
+        extra["цена_на_сайте"] = "отсутствует (показано «-»)"
 
     return {
         "name": name,
@@ -617,7 +681,7 @@ def extract_product(soup, url, final_url, status, checked_at):
         "model": model,
         "ean": ean,
         "category": category,
-        "category_path": category_path or None,
+        "category_path": category_path,
         "canonical_url": canon,
         "price_retail": retail,
         "price_wholesale": wholesale,
@@ -645,182 +709,81 @@ def extract_product(soup, url, final_url, status, checked_at):
 
 
 def extract_listing_links(soup, page_url):
-    """Return (subcats, products, pagination_urls) found on a catalog listing page."""
     subcats, products, pages = set(), set(), set()
     seen = set()
-    for a in soup.select('a[href]'):
+    # scope to main content: the site-wide mega menu (ul.tnav / menulev2)
+    # contains the whole catalog tree and must not be mistaken for
+    # page-local links
+    links = soup.select(".catcontent a[href]")
+    if not links:
+        links = [a for a in soup.select("a[href]")
+                 if not a.find_parent(["nav", "header", "footer"])
+                 and not a.find_parent(class_=re.compile(
+                     r"menulev|tnav|jsopener|breadcust|breadcrumb", re.I))]
+    for a in links:
         href = a.get("href", "")
         if not href or href.startswith(("#", "javascript", "mailto")):
             continue
         full = urljoin(page_url, href)
         full, _ = urldefrag(full)
-        if not same_site(full):
-            continue
-        if "/catalog/" not in full:
+        if not same_site(full) or "/catalog/" not in full:
             continue
         if full in seen:
             continue
         seen.add(full)
-        q = urlparse(full).query
-        if "p=" in q and urlparse(full).path.rstrip("/") == urlparse(page_url).path.rstrip("/"):
-            pages.add(norm_url(full))
-            continue
-        if q:
+        p = urlparse(full)
+        if p.query:
+            if "p=" in p.query and p.path.rstrip("/") == urlparse(page_url).path.rstrip("/"):
+                m = re.search(r"(?:^|&)p=(\d+)", p.query)
+                if m and int(m.group(1)) > 0:  # skip ?p=0 == base page
+                    pages.add(norm_url(full))
             continue
         (products if looks_like_product_url(full) else subcats).add(norm_url(full))
     return subcats, products, pages
 
 
 def looks_like_product_url(url: str) -> bool:
-    """Heuristic: product urls on this site are deep leaf slugs; categories are
-    shorter prefixes. Real classification happens after HTTP check."""
     path = urlparse(url).path.rstrip("/")
     if "/catalog/" not in path:
         return False
-    depth = path.count("/") - path.split("/").index("catalog")
-    # /catalog/<top>/<...> : depth counts segments after 'catalog'
     segs = [s for s in path.split("/") if s]
-    idx = segs.index("catalog") if "catalog" in segs else -1
-    after = len(segs) - idx - 1
-    return after >= 3
+    if "catalog" not in segs:
+        return False
+    after = len(segs) - segs.index("catalog") - 1
+    return after >= 4
 
 
 # --------------------------------------------------------------------------
-# Processing one URL
+# Store helpers
 # --------------------------------------------------------------------------
-
-def process_url(conn, url, kind, source, gate: dict):
-    """Fetch, classify, extract. Returns page_type."""
-    if gate.get("blocked_until") and time.time() < gate["blocked_until"]:
-        return "blocked"
-    resp, err = fetch(url)
-    checked_at = now()
-
-    if resp is None:
-        conn.execute(
-            "INSERT INTO crawl_errors(domain,url,stage,error,http_status,attempts,ts) VALUES(?,?,?,?,?,?,?)",
-            (DOMAIN, url, "fetch", err, None, MAX_ATTEMPTS, checked_at))
-        conn.execute(
-            "UPDATE url_frontier SET status='error', attempts=attempts+1, last_error=?, updated_at=? WHERE url=?",
-            (err, checked_at, url))
-        conn.commit()
-        return "error"
-
-    status = resp.status_code
-    final_url = resp.url
-    chain = " -> ".join(h.headers.get("Location", "") for h in resp.history) or None
-
-    if status == 403:
-        gate["blocked_403"] = gate.get("blocked_403", 0) + 1
-        conn.execute(
-            "INSERT INTO crawl_errors(domain,url,stage,error,http_status,attempts,ts) VALUES(?,?,?,?,?,?,?)",
-            (DOMAIN, url, "fetch", "403 forbidden / possible CAPTCHA", status, 1, checked_at))
-        conn.execute(
-            "UPDATE url_frontier SET status='blocked', attempts=attempts+1, last_error='403', updated_at=? WHERE url=?",
-            (checked_at, url))
-        conn.commit()
-        if gate["blocked_403"] >= 8:
-            gate["blocked_until"] = time.time() + 600
-            log("8 consecutive-ish 403s -> cooling down 600s")
-        return "blocked"
-
-    if status >= 400 and status != 404:
-        conn.execute(
-            "INSERT INTO crawl_errors(domain,url,stage,error,http_status,attempts,ts) VALUES(?,?,?,?,?,?,?)",
-            (DOMAIN, url, "fetch", f"HTTP {status}", status, 1, checked_at))
-        conn.execute(
-            "UPDATE url_frontier SET status='error', attempts=attempts+1, last_error=?, updated_at=? WHERE url=?",
-            (f"HTTP {status}", checked_at, url))
-        conn.commit()
-        return "error"
-
-    ctype = resp.headers.get("Content-Type", "")
-    raw = b""
-    try:
-        raw = resp.content[:MAX_BYTES]
-    except requests.RequestException as e:
-        err = f"read: {e}"
-        conn.execute(
-            "INSERT INTO crawl_errors(domain,url,stage,error,http_status,attempts,ts) VALUES(?,?,?,?,?,?,?)",
-            (DOMAIN, url, "read", err, status, 1, checked_at))
-        conn.execute(
-            "UPDATE url_frontier SET status='error', attempts=attempts+1, last_error=?, updated_at=? WHERE url=?",
-            (err, checked_at, url))
-        conn.commit()
-        return "error"
-    finally:
-        resp.close()
-
-    html = raw.decode("utf-8", "replace") if "html" in ctype or not ctype else raw.decode("utf-8", "replace")
-    soup = BeautifulSoup(html, "lxml")
-    text = soup.get_text("\n", strip=True)
-    page_type = classify(soup, text, final_url, status)
-    is_product = 1 if page_type == "product" else 0
-
-    conn.execute(
-        "INSERT INTO url_checks(url,domain,checked_at,http_status,final_url,redirect_chain,"
-        "content_type,page_type,is_product,content_length,error,source) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-        (url, DOMAIN, checked_at, status, norm_url(final_url) if same_site(final_url) else final_url,
-         chain, ctype, page_type, is_product, len(raw), None, source))
-
-    if page_type == "product":
-        try:
-            data = extract_product(soup, url, norm_url(final_url), status, checked_at)
-            store_product(conn, url, data)
-        except Exception as e:
-            conn.execute(
-                "INSERT INTO crawl_errors(domain,url,stage,error,http_status,attempts,ts) VALUES(?,?,?,?,?,?,?)",
-                (DOMAIN, url, "extract", f"{type(e).__name__}: {e}", status, 1, checked_at))
-            page_type = "product_extract_failed"
-            is_product = 0
-    elif page_type in ("listing", "category"):
-        try:
-            store_category(conn, url, soup, checked_at)
-            subcats, prods, pages = extract_listing_links(soup, url)
-            for u in subcats:
-                discover(conn, u, f"{page_type}_page", url)
-                frontier_add(conn, u, "category", f"{page_type}_page", parent=url)
-            for u in prods:
-                discover(conn, u, f"{page_type}_page", url)
-                frontier_add(conn, u, "product", f"{page_type}_page", parent=url)
-            for u in pages:
-                discover(conn, u, "pagination", url)
-                frontier_add(conn, u, "listing", "pagination", parent=url)
-        except Exception as e:
-            conn.execute(
-                "INSERT INTO crawl_errors(domain,url,stage,error,http_status,attempts,ts) VALUES(?,?,?,?,?,?,?)",
-                (DOMAIN, url, "extract_listing", f"{type(e).__name__}: {e}", status, 1, checked_at))
-
-    conn.execute(
-        "UPDATE url_frontier SET status='done', attempts=attempts+1, last_error=NULL, updated_at=? WHERE url=?",
-        (checked_at, url))
-    conn.commit()
-    return page_type
-
 
 def store_category(conn, url, soup, checked_at):
     h1 = soup.find("h1")
     name = h1.get_text(strip=True) if h1 else None
-    parent = str(Path(urlparse(url).path).parent).strip("/") or None
-    parent_url = f"{BASE}/{parent}/" if parent else f"{BASE}/catalog/"
     path = urlparse(url).path
-    depth = path.count("/") - 2
+    segs = [s for s in path.split("/") if s]
+    if "catalog" in segs:
+        parent_segs = segs[:segs.index("catalog") + 1]
+        depth = len(segs) - segs.index("catalog") - 1
+    else:
+        parent_segs = segs[:-1]
+        depth = max(len(segs) - 1, 0)
+    parent_url = f"{BASE}/{'/'.join(parent_segs)}/" if parent_segs else f"{BASE}/"
     conn.execute(
-        "INSERT INTO categories(domain,url,canonical_url,name,parent_url,path,depth,source,discovered_at,checked_at) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?) "
+        "INSERT INTO categories(domain,url,canonical_url,name,parent_url,path,depth,source,"
+        "discovered_at,checked_at) VALUES(?,?,?,?,?,?,?,?,?,?) "
         "ON CONFLICT(domain,url) DO UPDATE SET name=COALESCE(excluded.name,categories.name), "
         "checked_at=excluded.checked_at",
-        (DOMAIN, norm_url(url), norm_url(url), name, norm_url(parent_url) if parent else f"{BASE}/catalog/",
-         path, max(depth, 0), "crawl", now(), checked_at))
+        (DOMAIN, norm_url(url), norm_url(url), name, norm_url(parent_url),
+         path, depth, "crawl", now(), checked_at))
 
 
 def store_product(conn, url, d: dict):
     conn.execute(
-        "INSERT INTO products(domain,url,canonical_url,final_url,name,brand,article_mfr,article_seller,"
-        "model,ean,category,category_path,price_retail,price_wholesale,currency,price_unit,"
-        "availability,stock_json,region,description,image_url,page_type,http_status,source,"
-        "discovered_at,checked_at) "
+        "INSERT INTO products(domain,url,canonical_url,final_url,name,brand,article_mfr,"
+        "article_seller,model,ean,category,category_path,price_retail,price_wholesale,"
+        "currency,price_unit,availability,stock_json,region,description,image_url,"
+        "page_type,http_status,source,discovered_at,checked_at) "
         "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
         "ON CONFLICT(url) DO UPDATE SET "
         "  name=excluded.name, brand=excluded.brand, article_seller=excluded.article_seller, "
@@ -841,45 +804,152 @@ def store_product(conn, url, d: dict):
          d.get("image_url"), d.get("page_type"), d.get("http_status"), d.get("source"),
          now(), d.get("checked_at")))
 
-    # attributes
     conn.execute("DELETE FROM product_attributes WHERE product_url=?", (norm_url(url),))
-    attr_rows = []
+    rows = []
     for k, v in (d.get("attrs") or {}).items():
         if v in (None, "", []):
             continue
         if isinstance(v, (dict, list)):
             v = json.dumps(v, ensure_ascii=False)
-        attr_rows.append((norm_url(url), k, str(v), "характеристики"))
+        rows.append((norm_url(url), k, str(v), "характеристики"))
     for k, v in (d.get("extra") or {}).items():
         if isinstance(v, (dict, list)):
             v = json.dumps(v, ensure_ascii=False)
-        attr_rows.append((norm_url(url), k, str(v), "дополнительно"))
+        rows.append((norm_url(url), k, str(v), "дополнительно"))
     for key in ("material", "size", "color", "weight", "volume"):
         if d.get(key):
-            attr_rows.append((norm_url(url), key, str(d[key]), "стандарт"))
-    if attr_rows:
+            rows.append((norm_url(url), key, str(d[key]), "стандарт"))
+    if rows:
         conn.executemany(
-            "INSERT OR IGNORE INTO product_attributes(product_url,name,value,group_name) VALUES(?,?,?,?)",
-            attr_rows)
+            "INSERT OR IGNORE INTO product_attributes(product_url,name,value,group_name) "
+            "VALUES(?,?,?,?)", rows)
+
+
+def record_error(conn, url, stage, error, http_status=None, attempts=1):
+    conn.execute(
+        "INSERT INTO crawl_errors(domain,url,stage,error,http_status,attempts,ts) "
+        "VALUES(?,?,?,?,?,?,?)",
+        (DOMAIN, url, stage, error, http_status, attempts, now()))
 
 
 # --------------------------------------------------------------------------
-# Stage: sitemap discovery
+# Process one URL
 # --------------------------------------------------------------------------
 
-def stage_sitemap(conn, with_pilot=False, pilot_products=60, pilot_listings=10):
+def process_url(conn, url, source, gate: dict):
+    if gate.get("blocked_until") and time.time() < gate["blocked_until"]:
+        return "blocked"
+    resp, err = fetch(url)
+    checked_at = now()
+
+    if resp is None:
+        record_error(conn, url, "fetch", err, None, MAX_ATTEMPTS)
+        conn.execute(
+            "UPDATE url_frontier SET status='error', attempts=attempts+1, last_error=?, "
+            "updated_at=? WHERE url=?", (err, checked_at, url))
+        conn.commit()
+        return "error"
+
+    status = resp.status_code
+    final_url = resp.url
+    chain = " -> ".join(h.headers.get("Location", "") for h in resp.history) or None
+
+    if status == 403:
+        resp.close()
+        gate["blocked_403"] = gate.get("blocked_403", 0) + 1
+        record_error(conn, url, "fetch", "403 forbidden / possible CAPTCHA", status, 1)
+        conn.execute(
+            "UPDATE url_frontier SET status='blocked', attempts=attempts+1, last_error='403', "
+            "updated_at=? WHERE url=?", (checked_at, url))
+        conn.commit()
+        if gate["blocked_403"] >= 8:
+            gate["blocked_until"] = time.time() + 600
+            log("8x 403 -> cooling down 600s")
+        return "blocked"
+
+    if status >= 400 and status != 404:
+        record_error(conn, url, "fetch", f"HTTP {status}", status, 1)
+        conn.execute(
+            "UPDATE url_frontier SET status='error', attempts=attempts+1, last_error=?, "
+            "updated_at=? WHERE url=?", (f"HTTP {status}", checked_at, url))
+        conn.commit()
+        return "error"
+
+    ctype = resp.headers.get("Content-Type", "")
+    try:
+        raw = resp.content[:MAX_BYTES]
+    except requests.RequestException as e:
+        record_error(conn, url, "read", f"{e}", status, 1)
+        conn.execute(
+            "UPDATE url_frontier SET status='error', attempts=attempts+1, last_error=?, "
+            "updated_at=? WHERE url=?", (str(e), checked_at, url))
+        conn.commit()
+        return "error"
+    finally:
+        resp.close()
+
+    html = raw.decode("utf-8", "replace")
+    soup = BeautifulSoup(html, "lxml")
+    text = soup.get_text("\n", strip=True)
+    page_type = classify(soup, text, final_url, status)
+    is_product = 1 if page_type == "product" else 0
+
+    conn.execute(
+        "INSERT INTO url_checks(url,domain,checked_at,http_status,final_url,redirect_chain,"
+        "content_type,page_type,is_product,content_length,error,source) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        (url, DOMAIN, checked_at, status,
+         norm_url(final_url) if same_site(final_url) else final_url,
+         chain, ctype, page_type, is_product, len(raw), None, source))
+
+    if page_type == "product":
+        try:
+            data = extract_product(soup, url, norm_url(final_url), status, checked_at)
+            store_product(conn, url, data)
+        except Exception as e:
+            record_error(conn, url, "extract", f"{type(e).__name__}: {e}", status, 1)
+            page_type = "product_extract_failed"
+            is_product = 0
+            conn.execute("UPDATE url_checks SET page_type=?, is_product=0 WHERE id=last_insert_rowid()",
+                         (page_type,))
+    elif page_type in ("listing", "category"):
+        try:
+            store_category(conn, url, soup, checked_at)
+            subcats, prods, pages = extract_listing_links(soup, url)
+            for u in subcats:
+                discover(conn, u, f"{page_type}_page", url)
+                frontier_add(conn, u, "category", f"{page_type}_page", parent=url)
+            for u in prods:
+                discover(conn, u, f"{page_type}_page", url)
+                frontier_add(conn, u, "product", f"{page_type}_page", parent=url)
+            for u in pages:
+                discover(conn, u, "pagination", url)
+                frontier_add(conn, u, "listing", "pagination", parent=url)
+        except Exception as e:
+            record_error(conn, url, "extract_listing", f"{type(e).__name__}: {e}", status, 1)
+
+    conn.execute(
+        "UPDATE url_frontier SET status='done', attempts=attempts+1, last_error=NULL, "
+        "updated_at=? WHERE url=?", (checked_at, url))
+    conn.commit()
+    return page_type
+
+
+# --------------------------------------------------------------------------
+# Stages
+# --------------------------------------------------------------------------
+
+def stage_sitemap(conn, with_pilot=False, pilot_products=40):
     RAW.mkdir(parents=True, exist_ok=True)
     SAMPLES.mkdir(parents=True, exist_ok=True)
 
-    # robots.txt
-    robots_path = RAW / "robots.txt"
     resp, err = fetch(f"{BASE}/robots.txt")
     sitemap_decl = None
     crawl_delay = None
     if resp is not None and resp.status_code == 200:
-        robots_path.write_bytes(resp.content)
+        (RAW / "robots.txt").write_bytes(resp.content)
         resp.close()
-        txt = robots_path.read_text("utf-8", "replace")
+        txt = (RAW / "robots.txt").read_text("utf-8", "replace")
         m = re.search(r"Sitemap:\s*(\S+)", txt)
         sitemap_decl = m.group(1) if m else None
         m = re.search(r"Crawl-delay:\s*([\d.]+)", txt)
@@ -887,43 +957,38 @@ def stage_sitemap(conn, with_pilot=False, pilot_products=60, pilot_listings=10):
         log(f"robots.txt ok, sitemap={sitemap_decl}, crawl-delay={crawl_delay}")
     else:
         log(f"robots.txt failed: {err}")
-        conn.execute("INSERT INTO crawl_errors(domain,url,stage,error,http_status,attempts,ts) VALUES(?,?,?,?,?,?,?)",
-                     (DOMAIN, f"{BASE}/robots.txt", "sitemap", err or "non-200", None, 1, now()))
+        record_error(conn, f"{BASE}/robots.txt", "sitemap", err or "non-200")
     conn.execute(
-        "INSERT INTO domains(domain,scheme,robots_txt,sitemap_urls,crawl_delay,first_seen,last_crawled,notes) "
-        "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(domain) DO UPDATE SET "
+        "INSERT INTO domains(domain,scheme,robots_txt,sitemap_urls,crawl_delay,first_seen,"
+        "last_crawled,notes) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(domain) DO UPDATE SET "
         "robots_txt=excluded.robots_txt, sitemap_urls=excluded.sitemap_urls, "
         "crawl_delay=excluded.crawl_delay, last_crawled=excluded.last_crawled",
-        (DOMAIN, "https", str(robots_path.name) if robots_path.exists() else None,
+        (DOMAIN, "https", "robots.txt" if (RAW / "robots.txt").exists() else None,
          sitemap_decl, crawl_delay, now(), now(),
          "direct egress blocked from sandbox; crawled via GitHub Actions runner"))
     conn.commit()
 
-    # sitemap.xml
-    sm_path = RAW / "sitemap.xml.gz"
-    if sm_path.exists() and sm_path.stat().st_size > 1000:
-        log("sitemap already downloaded, re-parsing")
-    else:
+    sm_gz = RAW / "sitemap.xml.gz"
+    if not (sm_gz.exists() and sm_gz.stat().st_size > 1000):
         tmp = RAW / "sitemap.xml"
         resp, err = fetch(f"{BASE}/sitemap.xml", retries=2, stream_to=tmp)
         if resp is None or resp.status_code != 200:
             log(f"sitemap.xml failed: {err} status={getattr(resp, 'status_code', None)}")
-            conn.execute("INSERT INTO crawl_errors(domain,url,stage,error,http_status,attempts,ts) VALUES(?,?,?,?,?,?,?)",
-                         (DOMAIN, f"{BASE}/sitemap.xml", "sitemap", err or "non-200", getattr(resp, "status_code", None), 2, now()))
+            record_error(conn, f"{BASE}/sitemap.xml", "sitemap", err or "non-200",
+                         getattr(resp, "status_code", None), 2)
             conn.commit()
         else:
             resp.close()
-            with open(tmp, "rb") as fin, gzip.open(sm_path, "wb") as fout:
+            with open(tmp, "rb") as fin, gzip.open(sm_gz, "wb") as fout:
                 shutil.copyfileobj(fin, fout)
             tmp.unlink(missing_ok=True)
-            log(f"sitemap.xml saved: {sm_path.stat().st_size} bytes gz")
+            log(f"sitemap.xml saved: {sm_gz.stat().st_size} bytes gz")
 
     n_sm = 0
-    if sm_path.exists():
-        n_sm = ingest_sitemap(conn, sm_path)
-    log(f"sitemap URLs in discovery: {n_sm}")
+    if sm_gz.exists():
+        n_sm = ingest_sitemap(conn, sm_gz)
+    log(f"sitemap URLs: {n_sm}")
 
-    # catalog index (top categories)
     resp, err = fetch(f"{BASE}/catalog/")
     if resp is not None and resp.status_code == 200:
         html = resp.content[:MAX_BYTES].decode("utf-8", "replace")
@@ -939,13 +1004,10 @@ def stage_sitemap(conn, with_pilot=False, pilot_products=60, pilot_listings=10):
         conn.commit()
         log("catalog index ingested")
 
-    # samples for parser validation
     rows = conn.execute(
-        "SELECT url FROM url_frontier WHERE kind='product' AND url LIKE '%/catalog/%' ORDER BY RANDOM() LIMIT 4"
-    ).fetchall()
+        "SELECT url FROM url_frontier WHERE kind='product' ORDER BY RANDOM() LIMIT 4").fetchall()
     rows2 = conn.execute(
-        "SELECT url FROM url_frontier WHERE kind='category' ORDER BY RANDOM() LIMIT 3"
-    ).fetchall()
+        "SELECT url FROM url_frontier WHERE kind='category' ORDER BY RANDOM() LIMIT 3").fetchall()
     for i, (u,) in enumerate(rows + rows2):
         safe = re.sub(r"[^a-zA-Z0-9]+", "_", urlparse(u).path.strip("/"))[-90:] or f"page{i}"
         dest = SAMPLES / f"{safe}.html"
@@ -959,10 +1021,8 @@ def stage_sitemap(conn, with_pilot=False, pilot_products=60, pilot_listings=10):
         polite_sleep()
 
     set_progress(conn, "stage_sitemap_done", {"ts": now(), "urls": n_sm})
-
     if with_pilot:
-        stage_crawl(conn, limit_products=pilot_products, limit_listings=pilot_listings,
-                    pilot=True)
+        stage_crawl(conn, pilot=True, limit_products=pilot_products)
     return n_sm
 
 
@@ -970,20 +1030,13 @@ def ingest_sitemap(conn, sm_path: Path) -> int:
     count = 0
     try:
         with gzip.open(sm_path, "rb") as f:
-            context = ET.iterparse(f, events=("end",))
-            for _, elem in context:
-                tag = elem.tag.split("}")[-1]
-                if tag != "url":
+            for _, elem in ET.iterparse(f, events=("end",)):
+                if elem.tag.split("}")[-1] != "url":
                     continue
-                loc = lastmod = priority = None
+                loc = None
                 for child in elem:
-                    ctag = child.tag.split("}")[-1]
-                    if ctag == "loc":
+                    if child.tag.split("}")[-1] == "loc":
                         loc = (child.text or "").strip()
-                    elif ctag == "lastmod":
-                        lastmod = (child.text or "").strip()
-                    elif ctag == "priority":
-                        priority = (child.text or "").strip()
                 elem.clear()
                 if not loc or not same_site(loc):
                     continue
@@ -1002,98 +1055,104 @@ def ingest_sitemap(conn, sm_path: Path) -> int:
                     log(f"sitemap parsed {count} ...")
     except Exception as e:
         log(f"sitemap parse error: {e}")
-        conn.execute("INSERT INTO crawl_errors(domain,url,stage,error,http_status,attempts,ts) VALUES(?,?,?,?,?,?,?)",
-                     (DOMAIN, f"{BASE}/sitemap.xml", "parse", f"{type(e).__name__}: {e}", None, 1, now()))
+        record_error(conn, f"{BASE}/sitemap.xml", "parse", f"{type(e).__name__}: {e}")
     conn.commit()
-
-    # refine kinds using prefix analysis (catalog nodes vs leaves)
-    urls = [r[0] for r in conn.execute(
-        "SELECT url FROM url_frontier WHERE kind='catalog' AND status='new'")]
-    leaves = catalog_leaf_candidates(urls)
-    for u in urls:
-        kind = "product" if u.rstrip("/") in leaves else "category"
-        conn.execute("UPDATE url_frontier SET kind=? WHERE url=? AND status='new'", (kind, u))
-    conn.commit()
-    log(f"catalog leaf refinement: {len(leaves)} leaves of {len(urls)} catalog urls")
+    refine_leaf_kinds(conn)
+    kinds = dict(conn.execute(
+        "SELECT kind, COUNT(*) FROM url_frontier GROUP BY kind").fetchall())
+    log(f"frontier kinds: {kinds}")
     return count
 
 
-# --------------------------------------------------------------------------
-# Stage: crawl frontier
-# --------------------------------------------------------------------------
+ALL_KINDS = ("category", "listing", "catalog", "product", "content", "static")
 
-def stage_crawl(conn, limit_products=None, limit_listings=None, pilot=False):
+
+def stage_crawl(conn, pilot=False, limit_products=None, limit_listings=None):
+    conn.execute("UPDATE url_frontier SET status='new', updated_at=? "
+                 "WHERE status='in_progress'", (now(),))
+    conn.commit()
+    refine_leaf_kinds(conn)
+    if pilot:
+        kinds = ("product",)
+    else:
+        kinds = ALL_KINDS
+    kind_sql = ",".join("?" * len(kinds))
+    order_sql = ("CASE kind WHEN 'category' THEN 0 WHEN 'listing' THEN 1 "
+                 "WHEN 'catalog' THEN 2 WHEN 'product' THEN 3 "
+                 "WHEN 'content' THEN 4 ELSE 5 END, depth, url")
+
     gate = {"blocked_403": 0, "blocked_until": 0}
+    lock = threading.Lock()
     processed = get_progress(conn, "processed_total", 0) or 0
     products_done = 0
     listings_done = 0
     last_ckpt = time.time()
     last_ckpt_n = processed
-    stop_reason = None
-
-    def backlog():
-        return conn.execute(
-            "SELECT url, kind, source FROM url_frontier "
-            "WHERE status='new' AND kind IN ('product','category','listing','catalog') "
-            "ORDER BY CASE kind WHEN 'category' THEN 0 WHEN 'listing' THEN 1 WHEN 'catalog' THEN 2 ELSE 3 END, "
-            "         depth, url"
-        ).fetchall()
-
-    lock = threading.Lock()
+    stop = {"flag": False}
     stats = {"product": 0, "listing": 0, "category": 0, "not_found": 0, "other": 0,
-             "content": 0, "home": 0, "error": 0, "blocked": 0, "product_extract_failed": 0}
+             "content": 0, "home": 0, "error": 0, "blocked": 0,
+             "product_extract_failed": 0}
 
-    def worker():
-        nonlocal processed, products_done, listings_done, last_ckpt, last_ckpt_n, stop_reason
-        while True:
-            if stop_reason:
-                return
-            with lock:
-                if limit_products is not None and products_done >= limit_products:
-                    return
-                if limit_listings is not None and listings_done >= limit_listings and \
-                   (limit_products is None or products_done >= limit_products):
-                    return
-                row = conn.execute(
-                    "SELECT url, kind FROM url_frontier WHERE status='new' "
-                    "AND kind IN ('product','category','listing','catalog') "
-                    "ORDER BY CASE kind WHEN 'category' THEN 0 WHEN 'listing' THEN 1 "
-                    "WHEN 'catalog' THEN 2 ELSE 3 END, depth, url LIMIT 1").fetchone()
-                if row is None:
-                    return
-                url, kind = row
-                conn.execute("UPDATE url_frontier SET status='in_progress', updated_at=? WHERE url=?",
-                             (now(), url))
-                conn.commit()
-            try:
-                pt = process_url(conn, url, kind, kind, gate)
-            except Exception as e:
-                log(f"FATAL on {url}: {type(e).__name__}: {e}")
-                conn.execute("INSERT INTO crawl_errors(domain,url,stage,error,http_status,attempts,ts) VALUES(?,?,?,?,?,?,?)",
-                             (DOMAIN, url, "worker", f"{type(e).__name__}: {e}", None, 1, now()))
-                conn.execute("UPDATE url_frontier SET status='error', attempts=attempts+1, last_error=?, updated_at=? WHERE url=?",
-                             (str(e), now(), url))
-                conn.commit()
-                pt = "error"
-            with lock:
-                processed += 1
-                stats[pt] = stats.get(pt, 0) + 1
-                if pt == "product":
-                    products_done += 1
-                elif pt == "listing":
-                    listings_done += 1
-                # periodic checkpoint
-                if (processed - last_ckpt_n >= CHECKPOINT_EVERY or
-                        time.time() - last_ckpt >= CHECKPOINT_SECONDS):
-                    set_progress(conn, "processed_total", processed)
-                    set_progress(conn, "stats", stats)
-                    export_jsonl(conn)
-                    git_checkpoint(f"checkpoint: {processed} processed, {stats.get('product', 0)} products")
-                    last_ckpt = time.time()
-                    last_ckpt_n = processed
-            polite_sleep()
+    def worker(wid: int):
+        nonlocal processed, products_done, listings_done, last_ckpt, last_ckpt_n
+        conn_w = open_db()
+        try:
+            while not stop["flag"]:
+                with lock:
+                    if limit_products is not None and products_done >= limit_products:
+                        return
+                    if limit_listings is not None and listings_done >= limit_listings:
+                        return
+                    row = conn_w.execute(
+                        f"SELECT url FROM url_frontier WHERE status='new' AND kind IN ({kind_sql}) "
+                        f"ORDER BY {order_sql} LIMIT 1", kinds).fetchone()
+                    if row is None:
+                        return
+                    url = row[0]
+                    conn_w.execute(
+                        "UPDATE url_frontier SET status='in_progress', updated_at=? WHERE url=?",
+                        (now(), url))
+                    conn_w.commit()
+                try:
+                    pt = process_url(conn_w, url, "crawl", gate)
+                except Exception as e:
+                    log(f"FATAL on {url}: {type(e).__name__}: {e}")
+                    record_error(conn_w, url, "worker", f"{type(e).__name__}: {e}")
+                    conn_w.execute(
+                        "UPDATE url_frontier SET status='error', attempts=attempts+1, "
+                        "last_error=?, updated_at=? WHERE url=?", (str(e), now(), url))
+                    conn_w.commit()
+                    pt = "error"
+                with lock:
+                    processed += 1
+                    stats[pt] = stats.get(pt, 0) + 1
+                    if pt == "product":
+                        products_done += 1
+                    elif pt == "listing":
+                        listings_done += 1
+                    due = (processed - last_ckpt_n >= CHECKPOINT_EVERY or
+                           time.time() - last_ckpt >= CHECKPOINT_SECONDS)
+                if due:
+                    with CKPT_LOCK:
+                        with lock:
+                            already = (processed - last_ckpt_n < CHECKPOINT_EVERY and
+                                       time.time() - last_ckpt < CHECKPOINT_SECONDS)
+                        if not already:
+                            set_progress(conn_w, "processed_total", processed)
+                            set_progress(conn_w, "stats", stats)
+                            refine_leaf_kinds(conn_w)
+                            export_jsonl(conn_w)
+                            git_checkpoint(
+                                f"checkpoint: {processed} processed, "
+                                f"{stats.get('product', 0)} products")
+                            last_ckpt = time.time()
+                            last_ckpt_n = processed
+                polite_sleep()
+        finally:
+            conn_w.close()
 
-    threads = [threading.Thread(target=worker, daemon=True) for _ in range(WORKERS)]
+    threads = [threading.Thread(target=worker, args=(i,), daemon=True)
+               for i in range(WORKERS)]
     t0 = time.time()
     for t in threads:
         t.start()
@@ -1103,66 +1162,78 @@ def stage_crawl(conn, limit_products=None, limit_listings=None, pilot=False):
             if gate.get("blocked_until") and time.time() < gate["blocked_until"]:
                 log("domain cool-down active...")
     except KeyboardInterrupt:
-        stop_reason = "interrupt"
-        log("interrupt received, finishing workers...")
+        stop["flag"] = True
+        log("interrupt: finishing workers...")
     for t in threads:
-        t.join(timeout=60)
+        t.join(timeout=120)
 
     set_progress(conn, "processed_total", processed)
     set_progress(conn, "stats", stats)
     set_progress(conn, "stage_crawl_done", {"ts": now(), "pilot": pilot, "stats": stats})
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.Error:
+        pass
     export_jsonl(conn)
-    git_checkpoint(f"{'pilot' if pilot else 'crawl'} stage done: {processed} total, stats={json.dumps(stats, ensure_ascii=False)}")
+    git_checkpoint(
+        f"{'pilot' if pilot else 'crawl'} stage done: {processed} total, "
+        f"stats={json.dumps(stats, ensure_ascii=False)}")
     log(f"stage complete in {time.time()-t0:.0f}s, stats={stats}")
 
 
 # --------------------------------------------------------------------------
-# Exports & git checkpoints
+# Exports & git
 # --------------------------------------------------------------------------
 
 def export_jsonl(conn):
     OUT.mkdir(parents=True, exist_ok=True)
 
-    def dump(path, sql, mapper):
-        tmp = path.with_suffix(path.suffix + ".tmp")
+    def dump(path, sql, cols):
+        tmp = Path(str(path) + ".tmp")
         n = 0
         with open(tmp, "w", encoding="utf-8") as f:
             for row in conn.execute(sql):
-                f.write(json.dumps(mapper(row), ensure_ascii=False) + "\n")
+                f.write(json.dumps(dict(zip(cols, row)), ensure_ascii=False) + "\n")
                 n += 1
         tmp.replace(path)
         return n
 
-    cols = lambda t: [d[1] for d in conn.execute(f"PRAGMA table_info({t})")]
+    def cols_of(t):
+        return [d[1] for d in conn.execute(f"PRAGMA table_info({t})")]
 
     c1 = dump(OUT / "discovered_urls.jsonl",
-              "SELECT url, source, source_url, first_seen, times_seen FROM url_discovery ORDER BY url",
-              lambda r: dict(zip(["url", "source", "source_url", "first_seen", "times_seen"], r)))
-    pc = cols("products")
-    c2 = dump(OUT / "products.jsonl", "SELECT * FROM products ORDER BY url",
-              lambda r: dict(zip(pc, r)))
-    cc = cols("categories")
+              "SELECT url, source, source_url, first_seen, times_seen FROM url_discovery "
+              "ORDER BY url",
+              ["url", "source", "source_url", "first_seen", "times_seen"])
+    c2 = dump(OUT / "products.jsonl", "SELECT * FROM products ORDER BY url", cols_of("products"))
     c3 = dump(OUT / "categories.jsonl", "SELECT * FROM categories ORDER BY url",
-              lambda r: dict(zip(cc, r)))
+              cols_of("categories"))
     c4 = dump(OUT / "crawl_errors.jsonl",
-              "SELECT domain,url,stage,error,http_status,attempts,ts FROM crawl_errors ORDER BY ts",
-              lambda r: dict(zip(["domain", "url", "stage", "error", "http_status", "attempts", "ts"], r)))
+              "SELECT domain,url,stage,error,http_status,attempts,ts FROM crawl_errors "
+              "ORDER BY ts",
+              ["domain", "url", "stage", "error", "http_status", "attempts", "ts"])
     c5 = dump(OUT / "url_checks.jsonl",
-              "SELECT url,http_status,final_url,page_type,is_product,checked_at,error FROM url_checks ORDER BY url",
-              lambda r: dict(zip(["url", "http_status", "final_url", "page_type", "is_product", "checked_at", "error"], r)))
-    ac = cols("product_attributes")
+              "SELECT url,http_status,final_url,page_type,is_product,checked_at,error "
+              "FROM url_checks ORDER BY url",
+              ["url", "http_status", "final_url", "page_type", "is_product", "checked_at",
+               "error"])
     c6 = dump(OUT / "product_attributes.jsonl",
-              "SELECT product_url,name,value,group_name FROM product_attributes ORDER BY product_url",
-              lambda r: dict(zip(["product_url", "name", "value", "group_name"], r)))
+              "SELECT product_url,name,value,group_name FROM product_attributes "
+              "ORDER BY product_url",
+              ["product_url", "name", "value", "group_name"])
 
     frontier = dict(conn.execute(
         "SELECT status, COUNT(*) FROM url_frontier GROUP BY status").fetchall())
+    kinds = dict(conn.execute(
+        "SELECT kind, COUNT(*) FROM url_frontier GROUP BY kind").fetchall())
     ptype = dict(conn.execute(
-        "SELECT COALESCE(page_type,'?'), COUNT(*) FROM url_checks GROUP BY page_type").fetchall())
+        "SELECT COALESCE(page_type,'?'), COUNT(*) FROM url_checks GROUP BY page_type"
+    ).fetchall())
     progress = {
         "domain": DOMAIN,
         "updated_at": now(),
         "frontier_by_status": frontier,
+        "frontier_by_kind": kinds,
         "checks_by_page_type": ptype,
         "discovered": c1, "products": c2, "categories": c3,
         "errors": c4, "url_checks": c5, "attributes": c6,
@@ -1175,26 +1246,27 @@ def export_jsonl(conn):
 
 
 def git_checkpoint(msg):
-    """Commit crawl state + outputs and push. Best-effort, never raises."""
     try:
         os.chdir(ROOT)
-        subprocess.run(["git", "config", "user.name", "lemana-crawler"], capture_output=True)
+        subprocess.run(["git", "config", "user.name", "lemana-crawler"],
+                       capture_output=True)
         subprocess.run(["git", "config", "user.email", "crawler@users.noreply.github.com"],
                        capture_output=True)
-        subprocess.run(["git", "add", "crawl"], capture_output=True)
+        subprocess.run(["git", "add", "-A", "crawl"], capture_output=True)
         st = subprocess.run(["git", "diff", "--cached", "--quiet"], capture_output=True)
         if st.returncode == 0:
             log("checkpoint: nothing to commit")
             return True
-        subprocess.run(["git", "commit", "-m", msg], capture_output=True, timeout=120)
+        subprocess.run(["git", "commit", "-m", msg], capture_output=True, timeout=180)
         for attempt in range(3):
             r = subprocess.run(["git", "push", "origin", "HEAD:arena/18ce1576-repo"],
-                               capture_output=True, timeout=180)
+                               capture_output=True, timeout=300)
             if r.returncode == 0:
                 log(f"checkpoint pushed: {msg}")
                 return True
-            log(f"push failed (attempt {attempt+1}): {r.stderr.decode()[:200]}")
-            time.sleep(10 * (attempt + 1))
+            log(f"push failed (attempt {attempt+1}): "
+                f"{(r.stderr or b'').decode()[:200]}")
+            time.sleep(15 * (attempt + 1))
         return False
     except Exception as e:
         log(f"checkpoint error: {e}")
@@ -1231,26 +1303,17 @@ def main():
         if stage == "sitemap":
             stage_sitemap(conn, with_pilot=False)
         elif stage == "pilot":
-            stage_sitemap(conn, with_pilot=True, pilot_products=40, pilot_listings=8)
+            stage_sitemap(conn, with_pilot=True, pilot_products=40)
         else:
-            # ensure discovery exists (resume-safe: ingest only if frontier empty)
             n = conn.execute("SELECT COUNT(*) FROM url_frontier").fetchone()[0]
             if n == 0:
                 log("frontier empty -> running sitemap discovery first")
                 stage_sitemap(conn, with_pilot=False)
-            else:
-                # re-run leaf refinement in case new urls arrived
-                urls = [r[0] for r in conn.execute(
-                    "SELECT url FROM url_frontier WHERE kind='catalog' AND status='new'")]
-                if urls:
-                    leaves = catalog_leaf_candidates(urls)
-                    for u in urls:
-                        conn.execute("UPDATE url_frontier SET kind=? WHERE url=? AND status='new'",
-                                     ("product" if u.rstrip("/") in leaves else "category", u))
-                    conn.commit()
             stage_crawl(conn)
         progress = export_jsonl(conn)
-        git_checkpoint(f"crawler stage '{stage}' finished: {json.dumps(progress['frontier_by_status'])}")
+        git_checkpoint(
+            f"crawler stage '{stage}' finished: "
+            f"{json.dumps(progress['frontier_by_status'])}")
         log(f"FINAL progress: {json.dumps(progress, ensure_ascii=False)}")
     finally:
         conn.close()
