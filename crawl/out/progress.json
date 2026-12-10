@@ -1,34 +1,34 @@
 {
   "domain": "www.ck-smit.ru",
-  "updated_at": "2026-12-10T08:43:10+00:00",
+  "updated_at": "2026-12-10T09:11:28+00:00",
   "frontier_by_status": {
-    "done": 2832,
+    "done": 3953,
     "in_progress": 8,
-    "new": 44208
+    "new": 46176
   },
   "frontier_by_kind": {
-    "category": 2809,
+    "category": 2995,
     "content": 64,
-    "listing": 2839,
-    "product": 41335,
+    "listing": 3534,
+    "product": 43543,
     "static": 1
   },
   "checks_by_page_type": {
     "category": 8,
-    "listing": 2533,
-    "product": 291
+    "listing": 3623,
+    "product": 322
   },
-  "discovered": 58384,
-  "products": 291,
-  "categories": 2541,
+  "discovered": 63679,
+  "products": 322,
+  "categories": 3631,
   "errors": 0,
-  "url_checks": 2832,
-  "attributes": 3672,
-  "processed_total": 2827,
+  "url_checks": 3953,
+  "attributes": 4009,
+  "processed_total": 3945,
   "stats": {
-    "product": 164,
-    "listing": 894,
-    "category": 1,
+    "product": 31,
+    "listing": 1087,
+    "category": 0,
     "not_found": 0,
     "other": 0,
     "content": 0,
